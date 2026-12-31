@@ -4,6 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>UltraTube — 4K &amp; 8K YouTube Hub (No Shorts)</title>
+  <script>
+    // Paste your Google Cloud OAuth 2.0 Web Client ID here once before hosting (e.g. GitHub Pages).
+    // Add your exact page URL to "Authorized redirect URIs" in Google Cloud Console.
+    window.APP_CONFIG = {
+      GOOGLE_CLIENT_ID: ""
+    };
+  </script>
   <style>
     :root {
       --bg: #0f0f0f;
@@ -1769,17 +1776,17 @@
 
         <div id="liveOauthPanel" style="display:none;">
           <p class="helper-text" style="margin-top:0;margin-bottom:12px;">
-            Connect your Google Cloud OAuth 2.0 Web Client ID (<code>youtube.readonly</code>) or a YouTube Data API v3 Key to search and paginate live 4K &amp; 8K YouTube videos (50 per page, Shorts automatically excluded).
+            Save your Google OAuth 2.0 Client ID once (or set <code>APP_CONFIG.GOOGLE_CLIENT_ID</code> in the file). After that, clicking <strong>Sign in</strong> redirects straight to Google's official Sign-In page and returns you here authenticated.
           </p>
           <div class="form-field">
-            <label for="oauthClientIdInput">Google OAuth 2.0 Client ID (Sign-In + Live Search)</label>
+            <label for="oauthClientIdInput">Google OAuth 2.0 Client ID (One-Time Setup)</label>
             <input id="oauthClientIdInput" type="text" placeholder="1234567890-abcdef.apps.googleusercontent.com" />
             <p class="helper-text">
-              Add your hosted page origin (e.g. GitHub Pages URL) under Authorized JavaScript Origins in Google Cloud Console.
+              Add this page's exact URL under <strong>Authorized redirect URIs</strong> in Google Cloud Console.
             </p>
           </div>
           <button type="button" class="primary-btn" id="launchGoogleOauthBtn" style="width:100%;margin-bottom:14px;">
-            Authenticate with Google OAuth 2.0
+            Continue to Google Sign-In Page →
           </button>
           <div class="form-field" style="padding-top:12px;border-top:1px solid var(--border);">
             <label for="ytApiKeyInput">Or YouTube Data API v3 Key (Public 4K/8K Search)</label>
@@ -1800,6 +1807,8 @@
   <script>
     (function () {
       "use strict";
+
+      const APP_CONFIG = window.APP_CONFIG || { GOOGLE_CLIENT_ID: "" };
 
       const STORAGE_PREFIX = "ultratube_uhd_v1_";
       const safeStorage = {
@@ -2025,7 +2034,7 @@
         category: "All",
         searchQuery: "",
         user: safeStorage.get("user", null),
-        oauthClientId: safeStorage.get("oauthClientId", ""),
+        oauthClientId: APP_CONFIG.GOOGLE_CLIENT_ID || safeStorage.get("oauthClientId", ""),
         ytApiKey: safeStorage.get("ytApiKey", ""),
         accessToken: null,
         tokenExpiresAt: 0,
@@ -2133,7 +2142,13 @@
               <span>Sign in</span>
             </button>
           `;
-          $("openAuthBtn").addEventListener("click", () => openAuthModal("demo"));
+          $("openAuthBtn").addEventListener("click", () => {
+            if (state.oauthClientId) {
+              redirectToGoogleSignIn();
+            } else {
+              openAuthModal("oauth");
+            }
+          });
           return;
         }
 
@@ -3125,6 +3140,107 @@
         }
       }
 
+      function getOAuthRedirectUri() {
+        return window.location.origin + window.location.pathname;
+      }
+
+      function redirectToGoogleSignIn(customClientId) {
+        const clientId = (customClientId || state.oauthClientId || "").trim();
+        if (!clientId) {
+          openAuthModal("oauth");
+          showToast("Enter your Google OAuth Client ID once to enable Google Sign-In redirect");
+          return;
+        }
+        if (!/^https?:$/i.test(window.location.protocol)) {
+          showToast("Google Sign-In redirect requires hosting on https:// or http://localhost — use Demo Sign-In here");
+          openAuthModal("demo");
+          return;
+        }
+
+        state.oauthClientId = clientId;
+        safeStorage.set("oauthClientId", clientId);
+
+        const nonce = Math.random().toString(36).slice(2) + Date.now().toString(36);
+        safeStorage.set("oauthStateNonce", nonce);
+
+        const params = new URLSearchParams({
+          client_id: clientId,
+          redirect_uri: getOAuthRedirectUri(),
+          response_type: "token",
+          scope: "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email",
+          include_granted_scopes: "true",
+          state: nonce,
+          prompt: "select_account"
+        });
+
+        window.location.assign("https://accounts.google.com/o/oauth2/v2/auth?" + params.toString());
+      }
+
+      async function completeOAuthLogin(accessToken, expiresInSec) {
+        const expiresSec = Math.max(60, Number(expiresInSec || 3600) - 60);
+        state.accessToken = accessToken;
+        state.tokenExpiresAt = Date.now() + expiresSec * 1000;
+        safeStorage.set("oauthSession", {
+          token: state.accessToken,
+          expiresAt: state.tokenExpiresAt
+        });
+
+        try {
+          const profileRes = await fetchWithTimeout(
+            "https://www.googleapis.com/oauth2/v3/userinfo",
+            { headers: { Authorization: `Bearer ${accessToken}` } },
+            10000
+          );
+          const profile = profileRes.ok ? await profileRes.json() : {};
+          state.user = {
+            name: profile.name || (state.user && state.user.name) || "Google User",
+            email: profile.email || (state.user && state.user.email) || "Connected via Google",
+            mode: "oauth"
+          };
+          safeStorage.set("user", state.user);
+          closeAuthModal();
+          renderAll();
+          showToast(`Signed in as ${state.user.name}`);
+          await fetchLiveYouTubeUhd({ append: false });
+        } catch (_) {
+          state.user = state.user || { name: "Google User", email: "Connected via Google", mode: "oauth" };
+          safeStorage.set("user", state.user);
+          renderAll();
+          await fetchLiveYouTubeUhd({ append: false });
+        }
+      }
+
+      async function handleOAuthRedirectCallback() {
+        const hash = window.location.hash || "";
+        if (!hash.includes("access_token=") && !hash.includes("error=")) return false;
+
+        const params = new URLSearchParams(hash.replace(/^#/, ""));
+        const err = params.get("error");
+        const token = params.get("access_token");
+        const expiresIn = params.get("expires_in");
+        const returnedState = params.get("state");
+        const expectedState = safeStorage.get("oauthStateNonce", "");
+
+        try {
+          window.history.replaceState(null, document.title, getOAuthRedirectUri() + window.location.search);
+        } catch (_) {}
+        safeStorage.remove("oauthStateNonce");
+
+        if (err) {
+          showToast("Google Sign-In was cancelled or denied");
+          return false;
+        }
+        if (expectedState && returnedState && expectedState !== returnedState) {
+          showToast("Google Sign-In state mismatch — please try signing in again");
+          return false;
+        }
+        if (token) {
+          await completeOAuthLogin(token, expiresIn);
+          return true;
+        }
+        return false;
+      }
+
       async function startLiveGoogleOauth(opts) {
         const silent = !!(opts && opts.silent);
         const inputEl = $("oauthClientIdInput");
@@ -3133,62 +3249,36 @@
           if (!silent) showToast("Please enter a Google OAuth 2.0 Client ID");
           return;
         }
-        state.oauthClientId = clientId;
-        safeStorage.set("oauthClientId", clientId);
+        if (!silent) {
+          redirectToGoogleSignIn(clientId);
+          return;
+        }
 
+        // Silent background refresh when an existing 1-hour token expires
         try {
           await loadGisScript();
           const tokenClient = window.google.accounts.oauth2.initTokenClient({
             client_id: clientId,
             scope: "https://www.googleapis.com/auth/youtube.readonly https://www.googleapis.com/auth/userinfo.profile https://www.googleapis.com/auth/userinfo.email",
             callback: async (resp) => {
-              if (resp.error || !resp.access_token) {
-                if (!silent) showToast("Google sign-in was cancelled or failed");
-                return;
-              }
-              const expiresSec = Math.max(60, Number(resp.expires_in || 3600) - 60);
-              state.accessToken = resp.access_token;
-              state.tokenExpiresAt = Date.now() + expiresSec * 1000;
-              safeStorage.set("oauthSession", {
-                token: state.accessToken,
-                expiresAt: state.tokenExpiresAt
-              });
-
-              try {
-                const profileRes = await fetchWithTimeout(
-                  "https://www.googleapis.com/oauth2/v3/userinfo",
-                  { headers: { Authorization: `Bearer ${resp.access_token}` } },
-                  10000
-                );
-                const profile = profileRes.ok ? await profileRes.json() : {};
-                state.user = {
-                  name: profile.name || (state.user && state.user.name) || "Google User",
-                  email: profile.email || (state.user && state.user.email) || "Connected via OAuth 2.0",
-                  mode: "oauth"
-                };
-                safeStorage.set("user", state.user);
-                closeAuthModal();
-                renderAll();
-                await fetchLiveYouTubeUhd({ append: false });
-              } catch (_) {
-                renderAll();
-                showToast("Signed in, but YouTube API fetch failed");
-              }
+              if (resp.error || !resp.access_token) return;
+              await completeOAuthLogin(resp.access_token, resp.expires_in);
             }
           });
-          tokenClient.requestAccessToken({ prompt: silent ? "" : "select_account" });
-        } catch (_) {
-          if (!silent) showToast("Unable to load Google OAuth in this preview — use Instant Demo Sign-In");
-        }
+          tokenClient.requestAccessToken({ prompt: "" });
+        } catch (_) {}
       }
 
-      function restorePersistedSession() {
+      async function restorePersistedSession() {
+        const handledRedirect = await handleOAuthRedirectCallback();
+        if (handledRedirect) return;
+
         const savedSession = safeStorage.get("oauthSession", null);
         if (savedSession && savedSession.token && savedSession.expiresAt > Date.now()) {
           state.accessToken = savedSession.token;
           state.tokenExpiresAt = savedSession.expiresAt;
           if (!state.user) {
-            state.user = { name: "Google User", email: "Connected via OAuth 2.0", mode: "oauth" };
+            state.user = { name: "Google User", email: "Connected via Google", mode: "oauth" };
             safeStorage.set("user", state.user);
           }
           renderAll();
@@ -3196,7 +3286,6 @@
           return;
         }
         if (state.user && state.user.mode === "oauth" && state.oauthClientId) {
-          // Saved OAuth token expired (~1 hour): silently refresh without logging user out
           renderAll();
           startLiveGoogleOauth({ silent: true });
           return;
