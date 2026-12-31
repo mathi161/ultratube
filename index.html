@@ -811,6 +811,57 @@
       background: rgba(255, 0, 51, 0.1);
     }
 
+    /* Pagination / Load More */
+    .load-more-wrap {
+      display: none;
+      justify-content: center;
+      align-items: center;
+      flex-direction: column;
+      gap: 10px;
+      margin-top: 24px;
+      padding: 16px;
+    }
+
+    .load-more-wrap.visible {
+      display: flex;
+    }
+
+    .load-more-meta {
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .loading-banner {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 12px 16px;
+      margin-bottom: 14px;
+      border-radius: 12px;
+      background: var(--bg-elevated);
+      border: 1px solid var(--border-strong);
+      font-size: 0.86rem;
+      font-weight: 600;
+    }
+
+    .loading-banner.visible {
+      display: flex;
+    }
+
+    .spinner {
+      width: 18px;
+      height: 18px;
+      border: 2.5px solid var(--border-strong);
+      border-top-color: var(--accent);
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+    }
+
+    @keyframes spin {
+      to { transform: rotate(360deg); }
+    }
+
     /* Empty State */
     .empty-state {
       grid-column: 1 / -1;
@@ -1305,7 +1356,17 @@
       <span id="sourceBadgeText">Catalog: Curated 4K/8K Showcase</span>
     </div>
 
+    <div class="loading-banner" id="loadingBanner" aria-live="polite">
+      <span class="spinner" aria-hidden="true"></span>
+      <span id="loadingText">Fetching 4K &amp; 8K videos from YouTube...</span>
+    </div>
+
     <section class="video-grid" id="videoGrid" aria-label="4K and 8K video feed"></section>
+
+    <div class="load-more-wrap" id="loadMoreWrap">
+      <button type="button" class="primary-btn" id="loadMoreBtn">Load More 4K &amp; 8K Videos (Next 50)</button>
+      <span class="load-more-meta" id="loadMoreMeta"></span>
+    </div>
   </main>
 
   <!-- Google Authentication Modal -->
@@ -1343,17 +1404,24 @@
 
         <div id="liveOauthPanel" style="display:none;">
           <p class="helper-text" style="margin-top:0;margin-bottom:12px;">
-            Connect your own Google Cloud OAuth 2.0 Web Client ID to authenticate via Google Identity Services (<code>youtube.readonly</code>) and load live 4K/8K videos from YouTube Data API v3 with Shorts automatically stripped out.
+            Connect your Google Cloud OAuth 2.0 Web Client ID (<code>youtube.readonly</code>) or a YouTube Data API v3 Key to search and paginate live 4K &amp; 8K YouTube videos (50 per page, Shorts automatically excluded).
           </p>
           <div class="form-field">
-            <label for="oauthClientIdInput">Google OAuth 2.0 Client ID</label>
+            <label for="oauthClientIdInput">Google OAuth 2.0 Client ID (Sign-In + Live Search)</label>
             <input id="oauthClientIdInput" type="text" placeholder="1234567890-abcdef.apps.googleusercontent.com" />
             <p class="helper-text">
               Add your hosted page origin (e.g. GitHub Pages URL) under Authorized JavaScript Origins in Google Cloud Console.
             </p>
           </div>
-          <button type="button" class="primary-btn" id="launchGoogleOauthBtn" style="width:100%;">
+          <button type="button" class="primary-btn" id="launchGoogleOauthBtn" style="width:100%;margin-bottom:14px;">
             Authenticate with Google OAuth 2.0
+          </button>
+          <div class="form-field" style="padding-top:12px;border-top:1px solid var(--border);">
+            <label for="ytApiKeyInput">Or YouTube Data API v3 Key (Public 4K/8K Search)</label>
+            <input id="ytApiKeyInput" type="text" placeholder="AIzaSy..." />
+          </div>
+          <button type="button" class="secondary-btn" id="saveApiKeyBtn" style="width:100%;">
+            Connect API Key &amp; Fetch Live 4K/8K Videos
           </button>
         </div>
       </div>
@@ -1601,6 +1669,12 @@
         searchQuery: "",
         user: safeStorage.get("user", null),
         oauthClientId: safeStorage.get("oauthClientId", ""),
+        ytApiKey: safeStorage.get("ytApiKey", ""),
+        accessToken: null,
+        nextPageToken: null,
+        isLiveMode: false,
+        isLoading: false,
+        totalScanned: 0,
         likedIds: safeStorage.get("likedIds", []),
         savedIds: safeStorage.get("savedIds", []),
         videos: CURATED_VIDEOS.slice(),
@@ -1755,6 +1829,9 @@
 
         $("menuSignOutBtn").addEventListener("click", () => {
           state.user = null;
+          state.accessToken = null;
+          state.nextPageToken = null;
+          state.isLiveMode = false;
           state.videos = CURATED_VIDEOS.slice();
           state.dataSource = "Curated 4K/8K Showcase";
           if (state.category === "Watch Later" || state.category === "Liked") {
@@ -1815,7 +1892,7 @@
             return false;
           }
 
-          if (q) {
+          if (q && !state.isLiveMode) {
             const hay = `${v.title} ${v.channel} ${v.category} ${v.resolution} ${v.codec}`.toLowerCase();
             if (!hay.includes(q)) return false;
           }
@@ -1907,6 +1984,7 @@
             safeStorage.set("supportedOnly", false);
             renderAll();
           });
+          renderLoadMoreBar();
           return;
         }
 
@@ -1963,6 +2041,28 @@
         grid.querySelectorAll("[data-save]").forEach((el) => {
           el.addEventListener("click", () => toggleSave(el.dataset.save));
         });
+        renderLoadMoreBar();
+      }
+
+      function renderLoadMoreBar() {
+        const wrap = $("loadMoreWrap");
+        const meta = $("loadMoreMeta");
+        const btn = $("loadMoreBtn");
+        if (state.isLiveMode && state.nextPageToken) {
+          wrap.classList.add("visible");
+          btn.disabled = state.isLoading;
+          btn.textContent = state.isLoading ? "Loading next 50 from YouTube..." : "Load More 4K & 8K Videos (Next 50)";
+          meta.textContent = `Loaded ${state.videos.length} verified 4K/8K videos (${state.totalScanned} YouTube results scanned, Shorts & <4K filtered out).`;
+        } else {
+          wrap.classList.remove("visible");
+        }
+      }
+
+      function setLoading(loading, text) {
+        state.isLoading = loading;
+        $("loadingBanner").classList.toggle("visible", loading);
+        if (text) $("loadingText").textContent = text;
+        renderLoadMoreBar();
       }
 
       function toggleLike(id) {
@@ -2196,6 +2296,7 @@
       /* Auth Modal + Live Google Identity Services OAuth 2.0 */
       function openAuthModal(tab) {
         $("oauthClientIdInput").value = state.oauthClientId || "";
+        $("ytApiKeyInput").value = state.ytApiKey || "";
         switchAuthTab(tab || "demo");
         $("authModal").classList.add("open");
       }
@@ -2244,61 +2345,129 @@
         });
       }
 
-      async function fetchLiveYouTubeUhd(accessToken) {
-        const headers = { Authorization: `Bearer ${accessToken}` };
-        const q = encodeURIComponent(state.searchQuery.trim() || "4K 8K HDR nature cityscape");
-        const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoDefinition=high&videoDuration=medium&maxResults=15&q=${q}`;
-        const searchRes = await fetchWithTimeout(searchUrl, { headers }, 10000);
-        if (!searchRes.ok) throw new Error("YouTube Search API error");
-        const searchJson = await searchRes.json();
-        const ids = (searchJson.items || []).map((it) => it.id && it.id.videoId).filter(Boolean);
-        if (!ids.length) throw new Error("No UltraHD videos returned");
+      function hasLiveYouTubeAuth() {
+        return !!(state.accessToken || state.ytApiKey);
+      }
 
-        const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${ids.join(",")}`;
-        const detRes = await fetchWithTimeout(detailsUrl, { headers }, 10000);
-        if (!detRes.ok) throw new Error("YouTube Videos API error");
-        const detJson = await detRes.json();
+      function buildYouTubeUhdQuery(userQuery) {
+        const base = (userQuery || "").trim();
+        const resSuffix = state.resFilter === "8K" ? "8K" : state.resFilter === "4K" ? "4K" : "4K | 8K";
+        if (!base) return state.resFilter === "8K" ? "8K HDR 60fps" : state.resFilter === "4K" ? "4K HDR 60fps" : "4K 8K HDR 60fps";
+        if (/\b(4k|8k|2160p|4320p)\b/i.test(base)) return base;
+        return `${base} ${resSuffix}`;
+      }
 
-        const mapped = (detJson.items || [])
-          .map((item) => {
-            const sec = parseIsoDurationSec(item.contentDetails && item.contentDetails.duration);
-            const title = (item.snippet && item.snippet.title) || "";
-            // Strictly exclude YouTube Shorts (<= 60s or tagged #shorts)
-            if (sec <= 60 || /#shorts\b/i.test(title)) return null;
-            const is8k = /\b8k\b|4320p/i.test(title);
-            const is4k = is8k || /\b4k\b|2160p|uhd/i.test(title);
-            if (!is4k) return null;
-            const ch = (item.snippet && item.snippet.channelTitle) || "YouTube Creator";
-            return {
-              id: `yt-${item.id}`,
-              youtubeId: item.id,
-              title,
-              channel: ch,
-              initials: ch.slice(0, 2).toUpperCase(),
-              avatarBg: is8k ? "#9333ea" : "#2563eb",
-              category: "Nature",
-              resolution: is8k ? "8K" : "4K",
-              availableRes: is8k ? ["4K", "8K"] : ["4K"],
-              fps: 60,
-              hdr: /hdr/i.test(title),
-              codec: is8k ? "AV1" : "VP9",
-              bitrateMbps: is8k ? 85 : 42,
-              duration: formatTime(sec),
-              durationSec: sec,
-              views: item.statistics && item.statistics.viewCount ? `${Number(item.statistics.viewCount).toLocaleString()} views` : "Live UHD",
-              uploaded: "YouTube API",
-              thumb: (item.snippet && item.snippet.thumbnails && (item.snippet.thumbnails.maxres || item.snippet.thumbnails.high || item.snippet.thumbnails.medium).url) || CURATED_VIDEOS[0].thumb
-            };
-          })
-          .filter(Boolean);
+      async function fetchLiveYouTubeUhd(opts) {
+        const options = opts || {};
+        const append = !!options.append;
+        if (!hasLiveYouTubeAuth()) {
+          showToast("Connect Google OAuth 2.0 or a YouTube API Key to search all of YouTube");
+          openAuthModal("oauth");
+          return;
+        }
 
-        if (mapped.length) {
-          state.videos = mapped;
-          state.dataSource = "Live YouTube Data API v3 (Shorts Filtered)";
+        const headers = state.accessToken ? { Authorization: `Bearer ${state.accessToken}` } : {};
+        const keyParam = !state.accessToken && state.ytApiKey ? `&key=${encodeURIComponent(state.ytApiKey)}` : "";
+        const q = encodeURIComponent(buildYouTubeUhdQuery(state.searchQuery));
+        const pageParam = append && state.nextPageToken ? `&pageToken=${encodeURIComponent(state.nextPageToken)}` : "";
+
+        setLoading(true, append ? "Loading next 50 YouTube 4K/8K results..." : `Searching YouTube for "${state.searchQuery.trim() || "4K & 8K"}" (50/page)...`);
+
+        try {
+          const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoDefinition=high&maxResults=50&q=${q}${pageParam}${keyParam}`;
+          const searchRes = await fetchWithTimeout(searchUrl, { headers }, 10000);
+          if (!searchRes.ok) throw new Error("YouTube Search API error");
+          const searchJson = await searchRes.json();
+
+          state.nextPageToken = searchJson.nextPageToken || null;
+          const ids = (searchJson.items || []).map((it) => it.id && it.id.videoId).filter(Boolean);
+          if (!ids.length) {
+            if (!append) {
+              state.videos = [];
+              state.totalScanned = 0;
+              state.isLiveMode = true;
+              state.dataSource = "Live YouTube Data API v3 (Shorts Filtered)";
+              renderAll();
+            }
+            showToast("No additional 4K/8K YouTube videos found for this search.");
+            return;
+          }
+
+          const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${ids.join(",")}${keyParam}`;
+          const detRes = await fetchWithTimeout(detailsUrl, { headers }, 10000);
+          if (!detRes.ok) throw new Error("YouTube Videos API error");
+          const detJson = await detRes.json();
+          const rawItems = detJson.items || [];
+          state.totalScanned = append ? state.totalScanned + rawItems.length : rawItems.length;
+
+          const mapped = rawItems
+            .map((item) => {
+              const sec = parseIsoDurationSec(item.contentDetails && item.contentDetails.duration);
+              const title = (item.snippet && item.snippet.title) || "";
+              const desc = (item.snippet && item.snippet.description) || "";
+              const tags = Array.isArray(item.snippet && item.snippet.tags) ? item.snippet.tags.join(" ") : "";
+              const metaText = `${title} ${tags}`;
+
+              // Strictly exclude YouTube Shorts (<= 60s or tagged #shorts)
+              if (sec <= 60 || /#shorts\b/i.test(metaText)) return null;
+
+              const is8k = /\b8k\b|4320p/i.test(metaText) || /\b8k\b|4320p/i.test(desc.slice(0, 220));
+              const is4k = is8k || /\b4k\b|2160p|ultra\s*hd|\buhd\b/i.test(metaText) || /\b4k\b|2160p/i.test(desc.slice(0, 220));
+              if (!is4k) return null;
+
+              const ch = (item.snippet && item.snippet.channelTitle) || "YouTube Creator";
+              const thumbs = (item.snippet && item.snippet.thumbnails) || {};
+              const thumbUrl = (thumbs.maxres || thumbs.standard || thumbs.high || thumbs.medium || {}).url || CURATED_VIDEOS[0].thumb;
+
+              return {
+                id: `yt-${item.id}`,
+                youtubeId: item.id,
+                title,
+                channel: ch,
+                initials: ch.slice(0, 2).toUpperCase(),
+                avatarBg: is8k ? "#9333ea" : "#2563eb",
+                category: "All",
+                resolution: is8k ? "8K" : "4K",
+                availableRes: is8k ? ["4K", "8K"] : ["4K"],
+                fps: /60\s*fps|60p/i.test(metaText) ? 60 : 30,
+                hdr: /hdr|dolby\s*vision/i.test(metaText),
+                codec: is8k ? "AV1" : "VP9",
+                bitrateMbps: is8k ? 85 : 42,
+                duration: formatTime(sec),
+                durationSec: sec,
+                views: item.statistics && item.statistics.viewCount ? `${Number(item.statistics.viewCount).toLocaleString()} views` : "Live UHD",
+                uploaded: (item.snippet && item.snippet.publishedAt) ? item.snippet.publishedAt.slice(0, 10) : "YouTube",
+                thumb: thumbUrl
+              };
+            })
+            .filter(Boolean);
+
+          state.isLiveMode = true;
+          state.category = "All";
+          state.dataSource = state.accessToken ? "Live YouTube API (Google OAuth · 50/page)" : "Live YouTube API (API Key · 50/page)";
+
+          if (append) {
+            const seen = new Set(state.videos.map((v) => v.id));
+            mapped.forEach((v) => {
+              if (!seen.has(v.id)) {
+                state.videos.push(v);
+                seen.add(v.id);
+              }
+            });
+          } else {
+            state.videos = mapped;
+          }
+
           renderAll();
-          showToast(`Loaded ${mapped.length} live 4K/8K videos (Shorts excluded)`);
-        } else {
-          showToast("Connected! Kept curated 4K/8K feed (no long-form UHD matches).");
+          showToast(
+            mapped.length
+              ? `Loaded ${mapped.length} live 4K/8K videos (${state.videos.length} total, Shorts excluded)`
+              : "Page scanned — no 4K/8K matches on this page. Click Load More to scan next 50."
+          );
+        } catch (_) {
+          showToast("Live YouTube API request failed — check your OAuth Client ID / API Key or quota");
+        } finally {
+          setLoading(false);
         }
       }
 
@@ -2333,10 +2502,11 @@
                   email: profile.email || "Connected via OAuth 2.0",
                   mode: "oauth"
                 };
+                state.accessToken = resp.access_token;
                 safeStorage.set("user", state.user);
                 closeAuthModal();
                 renderAll();
-                await fetchLiveYouTubeUhd(resp.access_token);
+                await fetchLiveYouTubeUhd({ append: false });
               } catch (_) {
                 showToast("Signed in, but YouTube API fetch failed");
               }
@@ -2420,7 +2590,32 @@
       $("searchForm").addEventListener("submit", (e) => {
         e.preventDefault();
         state.searchQuery = $("searchInput").value;
-        renderGrid();
+        if (hasLiveYouTubeAuth()) {
+          state.nextPageToken = null;
+          fetchLiveYouTubeUhd({ append: false });
+        } else {
+          renderGrid();
+          showToast("Filtered local showcase — connect Google OAuth or API Key in Sign In to search all of YouTube");
+        }
+      });
+
+      $("loadMoreBtn").addEventListener("click", () => {
+        if (!state.isLoading && state.nextPageToken) {
+          fetchLiveYouTubeUhd({ append: true });
+        }
+      });
+
+      $("saveApiKeyBtn").addEventListener("click", () => {
+        const key = $("ytApiKeyInput").value.trim();
+        if (!key) {
+          showToast("Please enter a YouTube Data API v3 Key");
+          return;
+        }
+        state.ytApiKey = key;
+        safeStorage.set("ytApiKey", key);
+        state.nextPageToken = null;
+        closeAuthModal();
+        fetchLiveYouTubeUhd({ append: false });
       });
 
       $("searchInput").addEventListener("input", (e) => {
