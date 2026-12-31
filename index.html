@@ -7,11 +7,13 @@
   <script>
     // Paste your Google Cloud OAuth 2.0 Web Client ID here once before hosting (e.g. GitHub Pages).
     // Add your exact page URL to "Authorized redirect URIs" in Google Cloud Console.
-    const APP_CONFIG = {
+      const APP_CONFIG = {
   GOOGLE_CLIENT_ID: "481257574037-6be27d9sqeju6s46n7a6gr037ahrpgiv.apps.googleusercontent.com"
 };
     window.APP_CONFIG = {
-      GOOGLE_CLIENT_ID: ""
+      GOOGLE_CLIENT_ID: "",
+      CACHE_TTL_MS: 6 * 60 * 60 * 1000, // 6-hour shared cache TTL to minimise YouTube API quota
+      SHARED_CACHE_URL: ""              // Optional shared cache proxy URL (e.g. Cloudflare Worker / Apps Script)
     };
   </script>
   <style>
@@ -1603,7 +1605,7 @@
       </button>
 
       <form class="search-wrap" id="searchForm" role="search">
-        <input id="searchInput" type="search" placeholder="Search 4K & 8K long-form videos (Shorts excluded)..." autocomplete="off" />
+        <input id="searchInput" type="search" placeholder="Type topic and press Enter to search 4K & 8K videos (Shorts excluded)..." autocomplete="off" />
         <button type="button" class="search-clear" id="searchClearBtn" aria-label="Clear search">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M18 6L6 18M6 6l12 12"/></svg>
         </button>
@@ -1644,6 +1646,14 @@
           <option value="4K">Simulate 4K Display (2160p)</option>
           <option value="1080p">Simulate 1080p Display</option>
         </select>
+
+        <select class="display-select" id="sortSelect" aria-label="Sort videos locally">
+          <option value="default">Sort: Default</option>
+          <option value="res_desc">Sort: 8K First</option>
+          <option value="views_desc">Sort: Most Viewed</option>
+          <option value="newest">Sort: Newest First</option>
+          <option value="duration_desc">Sort: Longest</option>
+        </select>
       </div>
 
       <button type="button" class="shorts-shield" id="shortsShieldBtn" title="Click for Shorts exclusion policy">
@@ -1664,7 +1674,10 @@
 
     <div class="results-meta">
       <span id="resultsCountText">Showing 0 UltraHD videos</span>
-      <span id="sourceBadgeText">Catalog: Curated 4K/8K Showcase</span>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <span id="sourceBadgeText">Catalog: Curated 4K/8K Showcase</span>
+        <button type="button" class="mini-btn" id="clearCacheBtn" title="Clear cached YouTube search results" style="min-height:30px;padding:0 9px;border:1px solid var(--border);">Clear Cache</button>
+      </div>
     </div>
 
     <div class="loading-banner" id="loadingBanner" aria-live="polite">
@@ -1842,6 +1855,82 @@
         }
       };
 
+      /* Shared Query Cache (In-Memory + Persistent LocalStorage + Optional Remote Shared Cache URL) */
+      const CACHE_TTL_MS = Number(APP_CONFIG.CACHE_TTL_MS) || (6 * 60 * 60 * 1000);
+      const CACHE_MAX_ENTRIES = 25;
+      const memoryCache = new Map();
+
+      const sharedCache = {
+        normalizeKey(query) {
+          return (query || "__default_uhd__").trim().toLowerCase().replace(/\s+/g, " ");
+        },
+        readStore() {
+          const store = safeStorage.get("shared_query_cache", {});
+          return (store && typeof store === "object") ? store : {};
+        },
+        writeStore(store) {
+          const entries = Object.entries(store).sort((a, b) => (b[1].savedAt || 0) - (a[1].savedAt || 0));
+          const trimmed = Object.fromEntries(entries.slice(0, CACHE_MAX_ENTRIES));
+          safeStorage.set("shared_query_cache", trimmed);
+        },
+        async get(query) {
+          const key = this.normalizeKey(query);
+          const now = Date.now();
+
+          const mem = memoryCache.get(key);
+          if (mem && now - mem.savedAt < CACHE_TTL_MS) return mem;
+
+          const store = this.readStore();
+          const local = store[key];
+          if (local && now - local.savedAt < CACHE_TTL_MS) {
+            memoryCache.set(key, local);
+            return local;
+          }
+
+          if (APP_CONFIG.SHARED_CACHE_URL) {
+            try {
+              const res = await fetchWithTimeout(
+                `${APP_CONFIG.SHARED_CACHE_URL}${APP_CONFIG.SHARED_CACHE_URL.includes("?") ? "&" : "?"}q=${encodeURIComponent(key)}`,
+                { headers: { Accept: "application/json" } },
+                6000
+              );
+              if (res.ok) {
+                const remote = await res.json();
+                if (remote && Array.isArray(remote.videos) && now - (remote.savedAt || 0) < CACHE_TTL_MS) {
+                  memoryCache.set(key, remote);
+                  store[key] = remote;
+                  this.writeStore(store);
+                  return remote;
+                }
+              }
+            } catch (_) {}
+          }
+          return null;
+        },
+        set(query, entry) {
+          const key = this.normalizeKey(query);
+          const record = Object.assign({ savedAt: Date.now() }, entry);
+          memoryCache.set(key, record);
+          const store = this.readStore();
+          store[key] = record;
+          this.writeStore(store);
+
+          if (APP_CONFIG.SHARED_CACHE_URL) {
+            try {
+              fetch(APP_CONFIG.SHARED_CACHE_URL, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ key, record })
+              }).catch(() => {});
+            } catch (_) {}
+          }
+        },
+        clearAll() {
+          memoryCache.clear();
+          safeStorage.remove("shared_query_cache");
+        }
+      };
+
       const CURATED_VIDEOS = [
         {
           id: "uhd-iceland-8k",
@@ -1859,6 +1948,8 @@
           duration: "18:42",
           durationSec: 1122,
           views: "4.8M views",
+          viewCountNum: 4800000,
+          publishedTs: Date.now() - 14 * 86400000,
           uploaded: "2 weeks ago",
           subscribers: "1.42M subscribers",
           likesText: "184K",
@@ -1882,6 +1973,8 @@
           duration: "44:15",
           durationSec: 2655,
           views: "3.1M views",
+          viewCountNum: 3100000,
+          publishedTs: Date.now() - 30 * 86400000,
           uploaded: "1 month ago",
           subscribers: "920K subscribers",
           likesText: "112K",
@@ -1905,6 +1998,8 @@
           duration: "26:10",
           durationSec: 1570,
           views: "6.4M views",
+          viewCountNum: 6400000,
+          publishedTs: Date.now() - 21 * 86400000,
           uploaded: "3 weeks ago",
           subscribers: "2.1M subscribers",
           likesText: "245K",
@@ -1928,6 +2023,8 @@
           duration: "14:28",
           durationSec: 868,
           views: "5.2M views",
+          viewCountNum: 5200000,
+          publishedTs: Date.now() - 5 * 86400000,
           uploaded: "5 days ago",
           subscribers: "1.08M subscribers",
           likesText: "198K",
@@ -1951,6 +2048,8 @@
           duration: "11:54",
           durationSec: 714,
           views: "2.7M views",
+          viewCountNum: 2700000,
+          publishedTs: Date.now() - 60 * 86400000,
           uploaded: "2 months ago",
           subscribers: "780K subscribers",
           likesText: "94K",
@@ -1974,6 +2073,8 @@
           duration: "16:05",
           durationSec: 965,
           views: "1.9M views",
+          viewCountNum: 1900000,
+          publishedTs: Date.now() - 7 * 86400000,
           uploaded: "1 week ago",
           subscribers: "1.65M subscribers",
           likesText: "87K",
@@ -1997,6 +2098,8 @@
           duration: "21:33",
           durationSec: 1293,
           views: "7.5M views",
+          viewCountNum: 7500000,
+          publishedTs: Date.now() - 22 * 86400000,
           uploaded: "3 weeks ago",
           subscribers: "1.88M subscribers",
           likesText: "310K",
@@ -2020,6 +2123,8 @@
           duration: "58:20",
           durationSec: 3500,
           views: "4.1M views",
+          viewCountNum: 4100000,
+          publishedTs: Date.now() - 35 * 86400000,
           uploaded: "1 month ago",
           subscribers: "1.24M subscribers",
           likesText: "156K",
@@ -2035,7 +2140,11 @@
         supportedOnly: safeStorage.get("supportedOnly", false),
         displayProfile: safeStorage.get("displayProfile", "auto"),
         category: "All",
+        sortBy: safeStorage.get("sortBy", "default"),
         searchQuery: "",
+        inFlightQueryKey: null,
+        apiCallsMade: 0,
+        cacheHits: 0,
         user: safeStorage.get("user", null),
         oauthClientId: APP_CONFIG.GOOGLE_CLIENT_ID || safeStorage.get("oauthClientId", ""),
         ytApiKey: safeStorage.get("ytApiKey", ""),
@@ -2266,7 +2375,7 @@
 
       function getFilteredVideos() {
         const q = state.searchQuery.trim().toLowerCase();
-        return state.videos.filter((v) => {
+        const filtered = state.videos.filter((v) => {
           // Strict Shorts Exclusion Guard: never allow <= 60s or #shorts
           if (v.durationSec <= 60 || /#shorts\b/i.test(v.title)) return false;
 
@@ -2287,6 +2396,19 @@
           }
           return true;
         });
+
+        // Perform all sorting locally with zero API calls
+        const sorted = filtered.slice();
+        if (state.sortBy === "res_desc") {
+          sorted.sort((a, b) => (b.resolution === "8K" ? 1 : 0) - (a.resolution === "8K" ? 1 : 0) || (b.viewCountNum || 0) - (a.viewCountNum || 0));
+        } else if (state.sortBy === "views_desc") {
+          sorted.sort((a, b) => (b.viewCountNum || 0) - (a.viewCountNum || 0));
+        } else if (state.sortBy === "newest") {
+          sorted.sort((a, b) => (b.publishedTs || 0) - (a.publishedTs || 0));
+        } else if (state.sortBy === "duration_desc") {
+          sorted.sort((a, b) => (b.durationSec || 0) - (a.durationSec || 0));
+        }
+        return sorted;
       }
 
       function renderControls() {
@@ -2306,6 +2428,7 @@
 
         $("supportedOnlyToggle").setAttribute("aria-checked", String(state.supportedOnly));
         $("displayProfileSelect").value = state.displayProfile;
+        $("sortSelect").value = state.sortBy;
       }
 
       function renderCategories() {
@@ -3005,28 +3128,53 @@
       }
 
       function buildYouTubeUhdQuery(userQuery) {
+        // Always fetch combined 4K | 8K once per query so 4K/8K switching & sorting stay 100% local
         const base = (userQuery || "").trim();
-        const resSuffix = state.resFilter === "8K" ? "8K" : state.resFilter === "4K" ? "4K" : "4K | 8K";
-        if (!base) return state.resFilter === "8K" ? "8K HDR 60fps" : state.resFilter === "4K" ? "4K HDR 60fps" : "4K 8K HDR 60fps";
+        if (!base) return "4K 8K HDR 60fps";
         if (/\b(4k|8k|2160p|4320p)\b/i.test(base)) return base;
-        return `${base} ${resSuffix}`;
+        return `${base} 4K | 8K`;
       }
 
       async function fetchLiveYouTubeUhd(opts) {
         const options = opts || {};
         const append = !!options.append;
+        const forceRefresh = !!options.forceRefresh;
+        const rawQuery = state.searchQuery.trim();
+        const cacheKey = sharedCache.normalizeKey(rawQuery);
+
+        if (!append && !forceRefresh) {
+          const cached = await sharedCache.get(rawQuery);
+          if (cached && Array.isArray(cached.videos)) {
+            state.videos = cached.videos.slice();
+            state.nextPageToken = cached.nextPageToken || null;
+            state.totalScanned = cached.totalScanned || cached.videos.length;
+            state.isLiveMode = true;
+            state.category = "All";
+            state.cacheHits += 1;
+            const minsAgo = Math.max(0, Math.round((Date.now() - cached.savedAt) / 60000));
+            state.dataSource = `Shared Cache (${minsAgo}m ago · 0 API units)`;
+            renderAll();
+            showToast(`Loaded ${cached.videos.length} 4K/8K videos from shared cache (0 API quota used)`);
+            return;
+          }
+        }
+
         if (!hasLiveYouTubeAuth()) {
-          showToast("Connect Google OAuth 2.0 or a YouTube API Key to search all of YouTube");
+          showToast("Connect Google Sign-In or a YouTube API Key to search all of YouTube");
           openAuthModal("oauth");
           return;
         }
 
+        const inflightToken = `${cacheKey}::${append ? state.nextPageToken || "" : "p1"}`;
+        if (state.inFlightQueryKey === inflightToken) return;
+        state.inFlightQueryKey = inflightToken;
+
         const headers = state.accessToken ? { Authorization: `Bearer ${state.accessToken}` } : {};
         const keyParam = !state.accessToken && state.ytApiKey ? `&key=${encodeURIComponent(state.ytApiKey)}` : "";
-        const q = encodeURIComponent(buildYouTubeUhdQuery(state.searchQuery));
+        const q = encodeURIComponent(buildYouTubeUhdQuery(rawQuery));
         const pageParam = append && state.nextPageToken ? `&pageToken=${encodeURIComponent(state.nextPageToken)}` : "";
 
-        setLoading(true, append ? "Loading next 50 YouTube 4K/8K results..." : `Searching YouTube for "${state.searchQuery.trim() || "4K & 8K"}" (50/page)...`);
+        setLoading(true, append ? "Loading next 50 YouTube 4K/8K results..." : `Searching YouTube for "${rawQuery || "4K & 8K"}" (50/page)...`);
 
         try {
           const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoDefinition=high&maxResults=50&q=${q}${pageParam}${keyParam}`;
@@ -3104,6 +3252,8 @@
                 duration: formatTime(sec),
                 durationSec: sec,
                 views: item.statistics && item.statistics.viewCount ? `${Number(item.statistics.viewCount).toLocaleString()} views` : "Live UHD",
+                viewCountNum: item.statistics && item.statistics.viewCount ? Number(item.statistics.viewCount) : 0,
+                publishedTs: (item.snippet && item.snippet.publishedAt) ? Date.parse(item.snippet.publishedAt) || 0 : 0,
                 likesText: item.statistics && item.statistics.likeCount ? Number(item.statistics.likeCount).toLocaleString() : "",
                 subscribers: "YouTube Channel",
                 tags: Array.isArray(item.snippet && item.snippet.tags) ? item.snippet.tags.slice(0, 8) : [is8k ? "8K" : "4K", "UltraHD"],
@@ -3114,9 +3264,12 @@
             })
             .filter(Boolean);
 
+          state.apiCallsMade += 1;
           state.isLiveMode = true;
           state.category = "All";
-          state.dataSource = state.accessToken ? "Live YouTube API (Google OAuth · 50/page)" : "Live YouTube API (API Key · 50/page)";
+          state.dataSource = state.accessToken
+            ? `Live YouTube API (Cached · ${state.apiCallsMade} fetch${state.apiCallsMade === 1 ? "" : "es"})`
+            : `Live YouTube API Key (Cached · ${state.apiCallsMade} fetch${state.apiCallsMade === 1 ? "" : "es"})`;
 
           if (append) {
             const seen = new Set(state.videos.map((v) => v.id));
@@ -3130,15 +3283,22 @@
             state.videos = mapped;
           }
 
+          sharedCache.set(rawQuery, {
+            videos: state.videos.slice(),
+            nextPageToken: state.nextPageToken,
+            totalScanned: state.totalScanned
+          });
+
           renderAll();
           showToast(
             mapped.length
-              ? `Loaded ${mapped.length} live 4K/8K videos (${state.videos.length} total, Shorts excluded)`
+              ? `Loaded & cached ${mapped.length} 4K/8K videos (${state.videos.length} total, Shorts excluded)`
               : "Page scanned — no 4K/8K matches on this page. Click Load More to scan next 50."
           );
         } catch (_) {
           showToast("Live YouTube API request failed — check your OAuth Client ID / API Key or quota");
         } finally {
+          state.inFlightQueryKey = null;
           setLoading(false);
         }
       }
@@ -3371,16 +3531,17 @@
         showToast("Shorts strictly blocked: videos <= 60s, vertical 9:16, and #shorts are excluded.");
       });
 
-      $("searchForm").addEventListener("submit", (e) => {
+      $("searchForm").addEventListener("submit", async (e) => {
         e.preventDefault();
         closeWatchView();
-        state.searchQuery = $("searchInput").value;
-        if (hasLiveYouTubeAuth()) {
+        state.searchQuery = $("searchInput").value.trim();
+        const cached = await sharedCache.get(state.searchQuery);
+        if (cached || hasLiveYouTubeAuth()) {
           state.nextPageToken = null;
           fetchLiveYouTubeUhd({ append: false });
         } else {
           renderGrid();
-          showToast("Filtered local showcase — connect Google OAuth or API Key in Sign In to search all of YouTube");
+          showToast("Filtered local showcase — connect Google Sign-In or API Key to search all of YouTube");
         }
       });
 
@@ -3403,10 +3564,9 @@
         fetchLiveYouTubeUhd({ append: false });
       });
 
+      // Search runs ONLY when user presses Enter (form submit) or clicks Search button
       $("searchInput").addEventListener("input", (e) => {
-        state.searchQuery = e.target.value;
-        $("searchClearBtn").classList.toggle("visible", state.searchQuery.length > 0);
-        renderGrid();
+        $("searchClearBtn").classList.toggle("visible", e.target.value.length > 0);
       });
 
       $("searchClearBtn").addEventListener("click", () => {
@@ -3414,6 +3574,17 @@
         state.searchQuery = "";
         $("searchClearBtn").classList.remove("visible");
         renderGrid();
+      });
+
+      $("sortSelect").addEventListener("change", (e) => {
+        state.sortBy = e.target.value;
+        safeStorage.set("sortBy", state.sortBy);
+        renderGrid();
+      });
+
+      $("clearCacheBtn").addEventListener("click", () => {
+        sharedCache.clearAll();
+        showToast("Shared search cache cleared");
       });
 
       $("closeAuthModal").addEventListener("click", closeAuthModal);
