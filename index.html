@@ -1716,7 +1716,7 @@
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <button type="button" class="primary-btn" id="playAllBtn" style="min-height:34px;padding:0 14px;font-size:0.82rem;border-radius:999px;">▶ Play All</button>
         <button type="button" class="secondary-btn" id="forceYoutubeSearchBtn" style="display:none;min-height:34px;padding:0 12px;font-size:0.8rem;border-radius:999px;">Search YouTube API (100u)</button>
-        <button type="button" class="mini-btn" id="fetchMyLikedBtn" style="display:none;min-height:32px;padding:0 10px;border:1px solid var(--border);" title="Fetch your YouTube Liked 4K/8K videos for 1 quota unit">My Liked UHD (1u)</button>
+        <button type="button" class="mini-btn" id="fetchMyLikedBtn" style="display:none;min-height:32px;padding:0 10px;border:1px solid var(--border);" title="Fetch ALL of your YouTube Liked 4K & 8K videos (1 quota unit per 50 videos)">All My Liked UHD</button>
         <span id="sourceBadgeText">Catalog: Curated 4K/8K Showcase</span>
         <span class="cap-pill" id="quotaMeterPill" title="Estimated YouTube Data API v3 quota units used this session">Quota: 0u</span>
         <button type="button" class="mini-btn" id="clearCacheBtn" title="Clear cached YouTube results" style="min-height:30px;padding:0 9px;border:1px solid var(--border);">Clear Cache</button>
@@ -3553,52 +3553,105 @@
         }
       }
 
-      // Fetch user's Liked 4K/8K videos for just 1 quota unit (videos.list?myRating=like)
+      // Paginate through ALL of the signed-in user's YouTube Liked Videos (1 quota unit per 50 videos, Shorts excluded, cached per user)
       async function fetchMyLikedYouTubeUhd() {
         if (!state.accessToken) {
-          showToast("Sign in with Google to load your Liked 4K/8K videos");
+          if (state.oauthClientId && /^https?:$/i.test(window.location.protocol)) {
+            redirectToGoogleSignIn();
+          } else {
+            showToast("Sign in with Google to load your Liked 4K/8K videos");
+          }
           return;
         }
-        const likedKey = "__my_liked_uhd__";
+
+        const userKey = (state.user && state.user.email) ? state.user.email.toLowerCase() : "default";
+        const likedKey = `__my_all_liked_uhd__:${userKey}`;
         const cached = await sharedCache.get(likedKey);
         if (cached && Array.isArray(cached.videos)) {
           state.videos = cached.videos.slice();
           state.nextPageToken = null;
           state.isLiveMode = true;
           state.localSearchActive = false;
+          state.category = "All";
           state.cacheHits += 1;
-          state.dataSource = "My Liked 4K/8K (Cached · 0u)";
+          const minsAgo = Math.max(0, Math.round((Date.now() - cached.savedAt) / 60000));
+          state.dataSource = `All My Liked 4K/8K (${cached.videos.length} found · Cached ${minsAgo}m ago · 0u)`;
           renderAll();
-          showToast(`Loaded ${cached.videos.length} of your Liked 4K/8K videos from cache`);
+          showToast(`Loaded ${cached.videos.length} of your Liked 4K/8K videos from cache (0u)`);
           return;
         }
 
-        setLoading(true, "Fetching your Liked 4K/8K videos (1 quota unit)...");
+        setLoading(true, "Fetching all your YouTube Liked videos (1u per 50)...");
         try {
-          const res = await fetchWithTimeout(
-            "https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics,status&myRating=like&maxResults=50",
-            { headers: { Authorization: `Bearer ${state.accessToken}` } },
-            10000
-          );
-          if (!res.ok) throw new Error("Liked videos fetch failed");
-          state.quotaUnitsUsed += 1;
-          const json = await res.json();
-          const mapped = mapYouTubeVideoItems(json.items || []);
+          const allMapped = [];
+          const seen = new Set();
+          let pageToken = "";
+          let pageNum = 0;
+          let scannedTotal = 0;
+          const MAX_PAGES = 100; // Covers YouTube's full 5,000 Liked Videos cap (50 * 100)
+
+          while (pageNum < MAX_PAGES) {
+            pageNum += 1;
+            const pageParam = pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : "";
+            const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics,status&myRating=like&maxResults=50${pageParam}`;
+            const res = await fetchWithTimeout(
+              url,
+              { headers: { Authorization: `Bearer ${state.accessToken}` } },
+              10000
+            );
+            if (res.status === 401) {
+              state.accessToken = null;
+              state.tokenExpiresAt = 0;
+              safeStorage.remove("oauthSession");
+              showToast("Google session expired — please sign in again");
+              if (state.oauthClientId && /^https?:$/i.test(window.location.protocol)) {
+                redirectToGoogleSignIn();
+              }
+              return;
+            }
+            if (!res.ok) throw new Error("Liked videos fetch failed");
+
+            state.quotaUnitsUsed += 1;
+            const json = await res.json();
+            const rawItems = json.items || [];
+            scannedTotal += rawItems.length;
+
+            const batch = mapYouTubeVideoItems(rawItems);
+            batch.forEach((v) => {
+              if (!seen.has(v.id)) {
+                seen.add(v.id);
+                allMapped.push(v);
+              }
+            });
+
+            setLoading(true, `Scanning your Liked videos... Page ${pageNum} (${scannedTotal} scanned · ${allMapped.length} 4K/8K found · ${pageNum}u)`);
+
+            if (!json.nextPageToken || rawItems.length === 0) break;
+            pageToken = json.nextPageToken;
+          }
+
           state.isLiveMode = true;
           state.localSearchActive = false;
           state.category = "All";
           state.nextPageToken = null;
-          if (mapped.length) {
-            state.videos = mapped;
-            state.dataSource = "My Liked 4K/8K Videos (1u · Cached)";
-            sharedCache.set(likedKey, { videos: mapped.slice(), nextPageToken: null, totalScanned: (json.items || []).length });
+          state.totalScanned = scannedTotal;
+
+          if (allMapped.length) {
+            state.videos = allMapped;
+            state.dataSource = `All My Liked 4K/8K (${allMapped.length}/${scannedTotal} · ${pageNum}u · Cached)`;
+            sharedCache.set(likedKey, {
+              videos: allMapped.slice(),
+              nextPageToken: null,
+              totalScanned: scannedTotal
+            });
             renderAll();
-            showToast(`Loaded ${mapped.length} of your Liked 4K/8K videos (1 quota unit)`);
+            showToast(`Loaded all ${allMapped.length} Liked 4K/8K videos from ${scannedTotal} likes (${pageNum} quota units)`);
           } else {
-            showToast("No 4K/8K long-form videos found in your recent 50 Liked videos");
+            renderAll();
+            showToast(`Scanned all ${scannedTotal} Liked videos — none matched 4K/8K long-form criteria`);
           }
         } catch (_) {
-          showToast("Could not load Liked videos — check OAuth session");
+          showToast("Could not finish loading Liked videos — check OAuth session or quota");
         } finally {
           setLoading(false);
         }
