@@ -7,9 +7,6 @@
   <script>
     // Paste your Google Cloud OAuth 2.0 Web Client ID here once before hosting (e.g. GitHub Pages).
     // Add your exact page URL to "Authorized redirect URIs" in Google Cloud Console.
-    const APP_CONFIG = {
-  GOOGLE_CLIENT_ID: "481257574037-6be27d9sqeju6s46n7a6gr037ahrpgiv.apps.googleusercontent.com"
-};
     window.APP_CONFIG = {
       GOOGLE_CLIENT_ID: "481257574037-6be27d9sqeju6s46n7a6gr037ahrpgiv.apps.googleusercontent.com",
       CACHE_TTL_MS: 6 * 60 * 60 * 1000, // 6-hour shared cache TTL
@@ -2639,8 +2636,12 @@
 
       function toggleLike(id) {
         if (!state.user) {
-          showToast("Sign in with Google to like 4K/8K videos");
-          openAuthModal("demo");
+          if (state.oauthClientId && /^https?:$/i.test(window.location.protocol)) {
+            redirectToGoogleSignIn();
+          } else {
+            showToast("Sign in with Google to like 4K/8K videos");
+            openAuthModal("demo");
+          }
           return;
         }
         const idx = state.likedIds.indexOf(id);
@@ -2658,8 +2659,12 @@
 
       function toggleSave(id) {
         if (!state.user) {
-          showToast("Sign in with Google to save Watch Later queue");
-          openAuthModal("demo");
+          if (state.oauthClientId && /^https?:$/i.test(window.location.protocol)) {
+            redirectToGoogleSignIn();
+          } else {
+            showToast("Sign in with Google to save Watch Later queue");
+            openAuthModal("demo");
+          }
           return;
         }
         const idx = state.savedIds.indexOf(id);
@@ -3624,8 +3629,12 @@
         }
 
         if (!hasLiveYouTubeAuth()) {
-          showToast("Connect Google Sign-In or a YouTube API Key to search all of YouTube");
-          openAuthModal("oauth");
+          if (state.oauthClientId && /^https?:$/i.test(window.location.protocol)) {
+            redirectToGoogleSignIn();
+          } else {
+            showToast("Connect Google Sign-In or a YouTube API Key to search all of YouTube");
+            openAuthModal("oauth");
+          }
           return;
         }
 
