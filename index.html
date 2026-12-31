@@ -2823,6 +2823,148 @@
         }
       }
 
+      function updateWatchDetailsUI(video) {
+        const supported = isVideoSupported(video);
+        const activeTier = getActiveTier();
+        $("watchHeaderBadges").innerHTML = [
+          `<span class="cap-pill ok">${escapeHtml(video.resolution)} ${video.fps}fps${video.hdr ? " HDR" : ""}</span>`,
+          `<span class="cap-pill ${supported ? "ok" : "warn"}">${supported ? `✓ Supported on ${activeTier}` : `Exceeds ${activeTier} Native`}</span>`,
+          `<span class="cap-pill ok">16:9 Long-Form · Not a Short</span>`
+        ].join("");
+
+        $("playerVideoTitle").textContent = video.title;
+        $("watchChAvatar").textContent = video.initials;
+        $("watchChAvatar").style.background = video.avatarBg;
+        $("watchChName").textContent = video.channel;
+        $("watchChSub").textContent = `${video.subscribers || "YouTube Creator"} · ${video.category || "UltraHD"}`;
+
+        const ytLink = $("openYoutubeLink");
+        if (video.youtubeId) {
+          ytLink.href = `https://www.youtube.com/watch?v=${encodeURIComponent(video.youtubeId)}`;
+          ytLink.style.display = "inline-flex";
+        } else {
+          ytLink.style.display = "none";
+        }
+
+        $("watchStatsLine").innerHTML = `
+          <span>${escapeHtml(video.views)}</span>
+          <span>·</span>
+          <span>Published ${escapeHtml(video.uploaded)}</span>
+          <span>·</span>
+          <span>Duration ${escapeHtml(video.duration)}</span>
+          ${video.likesText ? `<span>·</span><span>${escapeHtml(video.likesText)} likes</span>` : ""}
+        `;
+
+        $("watchSpecsGrid").innerHTML = `
+          <div class="spec-box"><span>Max Resolution</span><strong>${video.resolution === "8K" ? "8K (7680×4320)" : "4K (3840×2160)"}</strong></div>
+          <div class="spec-box"><span>Frame Rate</span><strong>${video.fps} fps</strong></div>
+          <div class="spec-box"><span>Dynamic Range</span><strong>${video.hdr ? "HDR10 / BT.2020" : "SDR / BT.709"}</strong></div>
+          <div class="spec-box"><span>Video Codec</span><strong>${escapeHtml(video.codec)} (~${video.bitrateMbps} Mbps)</strong></div>
+          <div class="spec-box"><span>Display Match</span><strong>${supported ? `Native (${activeTier})` : `Downscaled (${activeTier})`}</strong></div>
+          <div class="spec-box"><span>Format</span><strong>16:9 Long-Form</strong></div>
+        `;
+
+        const descEl = $("watchDescription");
+        descEl.textContent = video.description || "No description provided.";
+        descEl.classList.add("collapsed");
+        $("descToggleBtn").textContent = "Show more";
+
+        const tags = Array.isArray(video.tags) ? video.tags : [];
+        $("watchTags").innerHTML = tags
+          .map((t) => `<button type="button" class="tag-pill" data-tag="${escapeHtml(t)}">#${escapeHtml(t)}</button>`)
+          .join("");
+        $("watchTags").querySelectorAll("[data-tag]").forEach((btn) => {
+          btn.addEventListener("click", () => {
+            closeWatchView();
+            state.searchQuery = btn.dataset.tag;
+            $("searchInput").value = state.searchQuery;
+            $("searchClearBtn").classList.add("visible");
+            if (hasLiveYouTubeAuth()) {
+              state.nextPageToken = null;
+              fetchLiveYouTubeUhd({ append: false });
+            } else {
+              renderGrid();
+            }
+          });
+        });
+
+        updatePlayerActionButtons();
+        renderUpNext(video.id);
+      }
+
+      async function syncMoreVideoInPlace(vdata) {
+        const ytId = vdata.video_id;
+        const localId = `yt-${ytId}`;
+        let existing = state.videos.find((v) => v.youtubeId === ytId || v.id === localId);
+
+        if (!existing) {
+          const title = vdata.title || "YouTube Video";
+          const ch = vdata.author || "YouTube Creator";
+          const is8k = /\b8k\b|4320p/i.test(title);
+          existing = {
+            id: localId,
+            youtubeId: ytId,
+            title,
+            channel: ch,
+            initials: ch.slice(0, 2).toUpperCase(),
+            avatarBg: is8k ? "#9333ea" : "#2563eb",
+            category: "All",
+            resolution: is8k ? "8K" : "4K",
+            availableRes: is8k ? ["4K", "8K"] : ["4K"],
+            fps: 60,
+            hdr: /hdr/i.test(title),
+            codec: is8k ? "AV1" : "VP9",
+            bitrateMbps: is8k ? 85 : 42,
+            duration: "Playing",
+            durationSec: 600,
+            views: "YouTube",
+            viewCountNum: 0,
+            publishedTs: Date.now(),
+            likesText: "",
+            subscribers: "YouTube Channel",
+            tags: [is8k ? "8K" : "4K", "UltraHD"],
+            description: "Playing from YouTube More Videos inside UltraTube.",
+            uploaded: "YouTube",
+            thumb: `https://i.ytimg.com/vi/${encodeURIComponent(ytId)}/hqdefault.jpg`
+          };
+          state.videos.unshift(existing);
+        }
+
+        state.activeVideoId = existing.id;
+        updateWatchDetailsUI(existing);
+
+        // Fetch full metadata (views, likes, duration, description, tags) in background if API auth is active (costs only 1 quota unit)
+        if (hasLiveYouTubeAuth()) {
+          try {
+            const headers = state.accessToken ? { Authorization: `Bearer ${state.accessToken}` } : {};
+            const keyParam = !state.accessToken && state.ytApiKey ? `&key=${encodeURIComponent(state.ytApiKey)}` : "";
+            const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${encodeURIComponent(ytId)}${keyParam}`;
+            const res = await fetchWithTimeout(url, { headers }, 8000);
+            if (!res.ok) return;
+            const json = await res.json();
+            const item = json.items && json.items[0];
+            if (!item) return;
+            const sec = parseIsoDurationSec(item.contentDetails && item.contentDetails.duration);
+            const title = (item.snippet && item.snippet.title) || existing.title;
+            const is8k = /\b8k\b|4320p/i.test(title);
+            existing.title = title;
+            existing.channel = (item.snippet && item.snippet.channelTitle) || existing.channel;
+            existing.resolution = is8k ? "8K" : "4K";
+            existing.duration = sec ? formatTime(sec) : existing.duration;
+            existing.durationSec = sec || existing.durationSec;
+            existing.views = item.statistics && item.statistics.viewCount ? `${Number(item.statistics.viewCount).toLocaleString()} views` : existing.views;
+            existing.viewCountNum = item.statistics && item.statistics.viewCount ? Number(item.statistics.viewCount) : existing.viewCountNum;
+            existing.likesText = item.statistics && item.statistics.likeCount ? Number(item.statistics.likeCount).toLocaleString() : "";
+            existing.description = (item.snippet && item.snippet.description) || existing.description;
+            existing.uploaded = (item.snippet && item.snippet.publishedAt) ? item.snippet.publishedAt.slice(0, 10) : existing.uploaded;
+            existing.tags = Array.isArray(item.snippet && item.snippet.tags) ? item.snippet.tags.slice(0, 8) : existing.tags;
+            if (state.activeVideoId === existing.id) {
+              updateWatchDetailsUI(existing);
+            }
+          } catch (_) {}
+        }
+      }
+
       function openPlayer(id) {
         const video = state.videos.find((v) => v.id === id);
         if (!video) return;
@@ -2939,6 +3081,13 @@
                     } catch (_) {}
                   },
                   onStateChange: (ev) => {
+                    // If user clicks a video inside YouTube's own "More videos" overlay, sync page details in-place
+                    if ((ev.data === 1 || ev.data === 3 || ev.data === 5) && ev.target && typeof ev.target.getVideoData === "function") {
+                      const vdata = ev.target.getVideoData();
+                      if (vdata && vdata.video_id && vdata.video_id !== video.youtubeId && state.activeVideoId !== `yt-${vdata.video_id}`) {
+                        syncMoreVideoInPlace(vdata);
+                      }
+                    }
                     // 0 === YT.PlayerState.ENDED -> auto-play next 4K/8K video in page
                     if (ev.data === 0 && state.autoplayNext) {
                       showPlayerHud("⏭ Autoplaying Next...");
