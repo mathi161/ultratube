@@ -1716,7 +1716,7 @@
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
         <button type="button" class="primary-btn" id="playAllBtn" style="min-height:34px;padding:0 14px;font-size:0.82rem;border-radius:999px;">▶ Play All</button>
         <button type="button" class="secondary-btn" id="forceYoutubeSearchBtn" style="display:none;min-height:34px;padding:0 12px;font-size:0.8rem;border-radius:999px;">Search YouTube API (100u)</button>
-        <button type="button" class="mini-btn" id="fetchMyLikedBtn" style="display:none;min-height:32px;padding:0 10px;border:1px solid var(--border);" title="Fetch ALL of your YouTube Liked 4K & 8K videos (1 quota unit per 50 videos)">All My Liked UHD</button>
+        <button type="button" class="mini-btn" id="fetchMyLikedBtn" style="display:none;min-height:32px;padding:0 10px;border:1px solid var(--border);" title="Fetch ALL of your YouTube Liked videos without filtering (1 quota unit per 50 videos)">All My Liked</button>
         <span id="sourceBadgeText">Catalog: Curated 4K/8K Showcase</span>
         <span class="cap-pill" id="quotaMeterPill" title="Estimated YouTube Data API v3 quota units used this session">Quota: 0u</span>
         <button type="button" class="mini-btn" id="clearCacheBtn" title="Clear cached YouTube results" style="min-height:30px;padding:0 9px;border:1px solid var(--border);">Clear Cache</button>
@@ -2198,6 +2198,7 @@
         quotaUnitsUsed: 0,
         cacheHits: 0,
         localSearchActive: false,
+        isLikedFeed: false,
         user: safeStorage.get("user", null),
         oauthClientId: APP_CONFIG.GOOGLE_CLIENT_ID || safeStorage.get("oauthClientId", ""),
         ytApiKey: safeStorage.get("ytApiKey", ""),
@@ -2430,8 +2431,8 @@
       function getFilteredVideos() {
         const q = state.searchQuery.trim().toLowerCase();
         const filtered = state.videos.filter((v) => {
-          // Strict Shorts Exclusion Guard: never allow <= 60s or #shorts
-          if (v.durationSec <= 60 || /#shorts\b/i.test(v.title)) return false;
+          // Strict Shorts Exclusion Guard on Home & Search (disabled when viewing All My Liked)
+          if (!state.isLikedFeed && (v.durationSec <= 60 || /#shorts\b/i.test(v.title))) return false;
 
           if (state.resFilter !== "ALL" && v.resolution !== state.resFilter) return false;
           if (state.supportedOnly && !isVideoSupported(v)) return false;
@@ -2467,7 +2468,7 @@
 
       function renderControls() {
         const baseList = state.videos.filter((v) => {
-          if (v.durationSec <= 60 || /#shorts\b/i.test(v.title)) return false;
+          if (!state.isLikedFeed && (v.durationSec <= 60 || /#shorts\b/i.test(v.title))) return false;
           if (state.supportedOnly && !isVideoSupported(v)) return false;
           return true;
         });
@@ -3388,7 +3389,8 @@
         return `${base} 4K | 8K`;
       }
 
-      function mapYouTubeVideoItems(rawItems) {
+      function mapYouTubeVideoItems(rawItems, opts) {
+        const includeAll = !!(opts && opts.includeAll);
         return (rawItems || [])
           .map((item) => {
             const sec = parseIsoDurationSec(item.contentDetails && item.contentDetails.duration);
@@ -3397,24 +3399,25 @@
             const tags = Array.isArray(item.snippet && item.snippet.tags) ? item.snippet.tags.join(" ") : "";
             const metaText = `${title} ${tags}`;
 
-            // Strictly exclude non-embeddable videos and YouTube Shorts (<= 60s or tagged #shorts)
-            if (item.status && item.status.embeddable === false) return null;
-            if (sec <= 60 || /#shorts\b/i.test(metaText)) return null;
-
-            // Must at least be HD according to YouTube Data API v3
             const isHd = !item.contentDetails || !item.contentDetails.definition || item.contentDetails.definition === "hd";
-            if (!isHd) return null;
-
             const fullText = `${metaText} ${desc}`;
             const re8k = /(?:^|[^a-z0-9])8k(?:$|[^a-z0-9]|60|30|hdr|uhd)|4320p|7680\s*[x×]\s*4320/i;
             const re4k = /(?:^|[^a-z0-9])4k(?:$|[^a-z0-9]|60|30|hdr|uhd)|2160p|3840\s*[x×]\s*2160|ultra\s*hd|(?:^|[^a-z0-9])uhd(?:$|[^a-z0-9])|dolby\s*vision|hdr10/i;
             const is8k = re8k.test(fullText);
             const is4k = is8k || re4k.test(fullText);
-            if (!is4k) return null;
 
+            if (!includeAll) {
+              // Strictly exclude non-embeddable videos, Shorts, SD, and non-4K/8K on Home & Search
+              if (item.status && item.status.embeddable === false) return null;
+              if (sec <= 60 || /#shorts\b/i.test(metaText)) return null;
+              if (!isHd) return null;
+              if (!is4k) return null;
+            }
+
+            const resLabel = is8k ? "8K" : is4k ? "4K" : (isHd ? "HD" : "SD");
             const ch = (item.snippet && item.snippet.channelTitle) || "YouTube Creator";
             const thumbs = (item.snippet && item.snippet.thumbnails) || {};
-            const thumbUrl = (thumbs.maxres || thumbs.standard || thumbs.high || thumbs.medium || {}).url || CURATED_VIDEOS[0].thumb;
+            const thumbUrl = (thumbs.maxres || thumbs.standard || thumbs.high || thumbs.medium || thumbs.default || {}).url || CURATED_VIDEOS[0].thumb;
 
             return {
               id: `yt-${item.id}`,
@@ -3422,23 +3425,23 @@
               title,
               channel: ch,
               initials: ch.slice(0, 2).toUpperCase(),
-              avatarBg: is8k ? "#9333ea" : "#2563eb",
+              avatarBg: is8k ? "#9333ea" : is4k ? "#2563eb" : "#475569",
               category: "All",
-              resolution: is8k ? "8K" : "4K",
-              availableRes: is8k ? ["4K", "8K"] : ["4K"],
+              resolution: resLabel,
+              availableRes: is8k ? ["4K", "8K"] : is4k ? ["4K"] : [resLabel],
               fps: /60\s*fps|60p/i.test(metaText) ? 60 : 30,
               hdr: /hdr|dolby\s*vision/i.test(metaText),
               codec: is8k ? "AV1" : "VP9",
-              bitrateMbps: is8k ? 85 : 42,
+              bitrateMbps: is8k ? 85 : is4k ? 42 : 12,
               duration: formatTime(sec),
               durationSec: sec,
-              views: item.statistics && item.statistics.viewCount ? `${Number(item.statistics.viewCount).toLocaleString()} views` : "Live UHD",
+              views: item.statistics && item.statistics.viewCount ? `${Number(item.statistics.viewCount).toLocaleString()} views` : "YouTube",
               viewCountNum: item.statistics && item.statistics.viewCount ? Number(item.statistics.viewCount) : 0,
               publishedTs: (item.snippet && item.snippet.publishedAt) ? Date.parse(item.snippet.publishedAt) || 0 : 0,
               likesText: item.statistics && item.statistics.likeCount ? Number(item.statistics.likeCount).toLocaleString() : "",
               subscribers: "YouTube Channel",
-              tags: Array.isArray(item.snippet && item.snippet.tags) ? item.snippet.tags.slice(0, 8) : [is8k ? "8K" : "4K", "UltraHD"],
-              description: desc || "No description provided by creator.",
+              tags: Array.isArray(item.snippet && item.snippet.tags) ? item.snippet.tags.slice(0, 8) : [resLabel],
+              description: includeAll ? desc.slice(0, 600) : (desc || "No description provided by creator."),
               uploaded: (item.snippet && item.snippet.publishedAt) ? item.snippet.publishedAt.slice(0, 10) : "YouTube",
               thumb: thumbUrl
             };
@@ -3454,6 +3457,7 @@
           state.videos = cached.videos.slice();
           state.nextPageToken = null;
           state.isLiveMode = true;
+          state.isLikedFeed = false;
           state.localSearchActive = false;
           state.cacheHits += 1;
           const minsAgo = Math.max(0, Math.round((Date.now() - cached.savedAt) / 60000));
@@ -3542,6 +3546,7 @@
             state.videos = mapped;
             state.nextPageToken = null;
             state.isLiveMode = true;
+            state.isLikedFeed = false;
             state.localSearchActive = false;
             state.category = "All";
             state.dataSource = `1-Unit Channel Playlists (${units}u total · Cached)`;
@@ -3572,19 +3577,22 @@
         }
 
         const userKey = (state.user && state.user.email) ? state.user.email.toLowerCase() : "default";
-        const likedKey = `__my_all_liked_uhd_v2__:${userKey}`;
+        const likedKey = `__my_all_liked_v3__:${userKey}`;
         const cached = await sharedCache.get(likedKey);
         if (cached && Array.isArray(cached.videos)) {
           state.videos = cached.videos.slice();
           state.nextPageToken = null;
           state.isLiveMode = true;
+          state.isLikedFeed = true;
           state.localSearchActive = false;
+          state.resFilter = "ALL";
+          state.supportedOnly = false;
           state.category = "All";
           state.cacheHits += 1;
           const minsAgo = Math.max(0, Math.round((Date.now() - cached.savedAt) / 60000));
-          state.dataSource = `All My Liked 4K/8K (${cached.videos.length} found · Cached ${minsAgo}m ago · 0u)`;
+          state.dataSource = `All My Liked Videos (${cached.videos.length} · Cached ${minsAgo}m ago · 0u)`;
           renderAll();
-          showToast(`Loaded ${cached.videos.length} of your Liked 4K/8K videos from cache (0u)`);
+          showToast(`Loaded all ${cached.videos.length} Liked videos from cache (0u)`);
           return;
         }
 
@@ -3623,7 +3631,7 @@
             const rawItems = json.items || [];
             scannedTotal += rawItems.length;
 
-            const batch = mapYouTubeVideoItems(rawItems);
+            const batch = mapYouTubeVideoItems(rawItems, { includeAll: true });
             batch.forEach((v) => {
               if (!seen.has(v.id)) {
                 seen.add(v.id);
@@ -3631,31 +3639,34 @@
               }
             });
 
-            setLoading(true, `Scanning your Liked videos... Page ${pageNum} (${scannedTotal} scanned · ${allMapped.length} 4K/8K found · ${pageNum}u)`);
+            setLoading(true, `Loading all your Liked videos... Page ${pageNum} (${allMapped.length} loaded · ${pageNum}u)`);
 
             if (!json.nextPageToken || rawItems.length === 0) break;
             pageToken = json.nextPageToken;
           }
 
           state.isLiveMode = true;
+          state.isLikedFeed = true;
           state.localSearchActive = false;
+          state.resFilter = "ALL";
+          state.supportedOnly = false;
           state.category = "All";
           state.nextPageToken = null;
           state.totalScanned = scannedTotal;
 
           if (allMapped.length) {
             state.videos = allMapped;
-            state.dataSource = `All My Liked 4K/8K (${allMapped.length}/${scannedTotal} · ${pageNum}u · Cached)`;
+            state.dataSource = `All My Liked Videos (${allMapped.length} total · ${pageNum}u · Cached)`;
             sharedCache.set(likedKey, {
               videos: allMapped.slice(),
               nextPageToken: null,
               totalScanned: scannedTotal
             });
             renderAll();
-            showToast(`Loaded all ${allMapped.length} Liked 4K/8K videos from ${scannedTotal} likes (${pageNum} quota units)`);
+            showToast(`Loaded all ${allMapped.length} of your Liked videos (${pageNum} quota units)`);
           } else {
             renderAll();
-            showToast(`Scanned all ${scannedTotal} Liked videos — none matched 4K/8K long-form criteria`);
+            showToast("No Liked videos found on this YouTube account");
           }
         } catch (_) {
           showToast("Could not finish loading Liked videos — check OAuth session or quota");
@@ -3754,6 +3765,7 @@
           state.quotaUnitsUsed += 101; // 100u search.list + 1u videos.list
           state.apiCallsMade += 1;
           state.isLiveMode = true;
+          state.isLikedFeed = false;
           state.localSearchActive = false;
           state.category = "All";
           state.dataSource = state.accessToken
