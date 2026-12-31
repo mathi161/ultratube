@@ -7,9 +7,6 @@
   <script>
     // Paste your Google Cloud OAuth 2.0 Web Client ID here once before hosting (e.g. GitHub Pages).
     // Add your exact page URL to "Authorized redirect URIs" in Google Cloud Console.
-      const APP_CONFIG = {
-  GOOGLE_CLIENT_ID: "481257574037-6be27d9sqeju6s46n7a6gr037ahrpgiv.apps.googleusercontent.com"
-};
     window.APP_CONFIG = {
       GOOGLE_CLIENT_ID: "",
       CACHE_TTL_MS: 6 * 60 * 60 * 1000, // 6-hour shared cache TTL to minimise YouTube API quota
@@ -1198,6 +1195,42 @@
       border: 1px solid var(--border);
       border-radius: 14px;
       padding: 14px;
+      display: flex;
+      flex-direction: column;
+      max-height: 82vh;
+    }
+
+    .upnext-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 10px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .upnext-scroll {
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      padding-right: 2px;
+      flex: 1;
+    }
+
+    .autoplay-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 0.74rem;
+      font-weight: 700;
+      color: var(--text-muted);
+      cursor: pointer;
+    }
+
+    .autoplay-pill.on {
+      color: var(--ok);
     }
 
     .player-hud {
@@ -1675,6 +1708,7 @@
     <div class="results-meta">
       <span id="resultsCountText">Showing 0 UltraHD videos</span>
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+        <button type="button" class="primary-btn" id="playAllBtn" style="min-height:34px;padding:0 14px;font-size:0.82rem;border-radius:999px;">▶ Play All</button>
         <span id="sourceBadgeText">Catalog: Curated 4K/8K Showcase</span>
         <button type="button" class="mini-btn" id="clearCacheBtn" title="Clear cached YouTube search results" style="min-height:30px;padding:0 9px;border:1px solid var(--border);">Clear Cache</button>
       </div>
@@ -1732,6 +1766,8 @@
               </div>
             </div>
             <div class="watch-actions">
+              <button type="button" class="action-pill" id="watchPrevBtn" title="Previous video (Shift+P)">⏮ Prev</button>
+              <button type="button" class="action-pill" id="watchNextBtn" title="Next video (Shift+N)">Next ⏭</button>
               <button type="button" class="action-pill" id="playerLikeBtn">♡ Like</button>
               <button type="button" class="action-pill" id="playerSaveBtn">+ Watch Later</button>
               <button type="button" class="action-pill" id="playerShareBtn">Share</button>
@@ -1750,8 +1786,14 @@
         </div>
 
         <aside class="watch-sidebar">
-          <div class="upnext-title">Up Next · 4K &amp; 8K Only (No Shorts)</div>
-          <div class="upnext-list" id="upNextList"></div>
+          <div class="upnext-header">
+            <div class="upnext-title" style="margin:0;">Up Next (<span id="upNextCount">0</span>)</div>
+            <button type="button" class="autoplay-pill on" id="autoplayToggleBtn" aria-pressed="true">Autoplay: ON</button>
+          </div>
+          <div class="upnext-scroll" id="upNextList"></div>
+          <button type="button" class="secondary-btn" id="sidebarLoadMoreBtn" style="display:none;width:100%;margin-top:10px;min-height:38px;font-size:0.8rem;">
+            Load More 4K/8K Videos (+50)
+          </button>
         </aside>
       </div>
     </section>
@@ -2167,6 +2209,7 @@
         playerMuted: false,
         playerVolume: 100,
         playerRate: 1,
+        autoplayNext: safeStorage.get("autoplayNext", true),
         ytPlayer: null,
         hudTimer: null,
         theaterMode: false,
@@ -2894,6 +2937,19 @@
                     try {
                       ev.target.setPlaybackQuality(video.resolution === "8K" ? "highres" : "hd2160");
                     } catch (_) {}
+                  },
+                  onStateChange: (ev) => {
+                    // 0 === YT.PlayerState.ENDED -> auto-play next 4K/8K video in page
+                    if (ev.data === 0 && state.autoplayNext) {
+                      showPlayerHud("⏭ Autoplaying Next...");
+                      controlNextPrevVideo(1);
+                    }
+                  },
+                  onError: () => {
+                    if (state.autoplayNext) {
+                      showToast("Video restricted from embedding — playing next 4K/8K video");
+                      controlNextPrevVideo(1);
+                    }
                   }
                 }
               });
@@ -3012,6 +3068,10 @@
           if (!state.playerPlaying) return;
           state.playerProgressSec += 1;
           if (state.playerProgressSec >= video.durationSec) {
+            if (state.autoplayNext) {
+              controlNextPrevVideo(1);
+              return;
+            }
             state.playerProgressSec = 0;
           }
           updateProgressUI(video);
@@ -3040,12 +3100,34 @@
       }
 
       function renderUpNext(currentId) {
-        const list = getFilteredVideos().filter((v) => v.id !== currentId).slice(0, 5);
-        $("upNextList").innerHTML = list
+        const allFiltered = getFilteredVideos();
+        const curIdx = allFiltered.findIndex((v) => v.id === currentId);
+        // Order Up Next starting immediately after current video, wrapping around so every video is playable in-page
+        const ordered = curIdx >= 0
+          ? allFiltered.slice(curIdx + 1).concat(allFiltered.slice(0, curIdx))
+          : allFiltered.filter((v) => v.id !== currentId);
+
+        $("upNextCount").textContent = ordered.length;
+        const apBtn = $("autoplayToggleBtn");
+        if (apBtn) {
+          apBtn.textContent = state.autoplayNext ? "Autoplay: ON" : "Autoplay: OFF";
+          apBtn.classList.toggle("on", state.autoplayNext);
+          apBtn.setAttribute("aria-pressed", String(state.autoplayNext));
+        }
+
+        const sideMore = $("sidebarLoadMoreBtn");
+        if (sideMore) {
+          const showMore = !!(state.isLiveMode && state.nextPageToken);
+          sideMore.style.display = showMore ? "inline-flex" : "none";
+          sideMore.disabled = state.isLoading;
+          sideMore.textContent = state.isLoading ? "Loading next 50..." : "Load More 4K/8K Videos (+50)";
+        }
+
+        $("upNextList").innerHTML = ordered
           .map(
             (v) => `
             <button type="button" class="upnext-item" data-next="${escapeHtml(v.id)}">
-              <img class="upnext-thumb" src="${escapeHtml(v.thumb)}" alt="" />
+              <img class="upnext-thumb" src="${escapeHtml(v.thumb)}" alt="" loading="lazy" />
               <div class="upnext-info">
                 <strong>${escapeHtml(v.title)}</strong>
                 <span>${escapeHtml(v.channel)}</span>
@@ -3177,7 +3259,7 @@
         setLoading(true, append ? "Loading next 50 YouTube 4K/8K results..." : `Searching YouTube for "${rawQuery || "4K & 8K"}" (50/page)...`);
 
         try {
-          const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoDefinition=high&maxResults=50&q=${q}${pageParam}${keyParam}`;
+          const searchUrl = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&videoDefinition=high&videoEmbeddable=true&maxResults=50&q=${q}${pageParam}${keyParam}`;
           const searchRes = await fetchWithTimeout(searchUrl, { headers }, 10000);
           if (searchRes.status === 401 && state.accessToken) {
             state.accessToken = null;
@@ -3209,7 +3291,7 @@
             return;
           }
 
-          const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics&id=${ids.join(",")}${keyParam}`;
+          const detailsUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails,statistics,status&id=${ids.join(",")}${keyParam}`;
           const detRes = await fetchWithTimeout(detailsUrl, { headers }, 10000);
           if (!detRes.ok) throw new Error("YouTube Videos API error");
           const detJson = await detRes.json();
@@ -3224,7 +3306,8 @@
               const tags = Array.isArray(item.snippet && item.snippet.tags) ? item.snippet.tags.join(" ") : "";
               const metaText = `${title} ${tags}`;
 
-              // Strictly exclude YouTube Shorts (<= 60s or tagged #shorts)
+              // Strictly exclude non-embeddable videos and YouTube Shorts (<= 60s or tagged #shorts)
+              if (item.status && item.status.embeddable === false) return null;
               if (sec <= 60 || /#shorts\b/i.test(metaText)) return null;
 
               const is8k = /\b8k\b|4320p/i.test(metaText) || /\b8k\b|4320p/i.test(desc.slice(0, 220));
@@ -3477,6 +3560,9 @@
         renderControls();
         renderCategories();
         renderGrid();
+        if (state.activeVideoId) {
+          renderUpNext(state.activeVideoId);
+        }
       }
 
       /* Event Wiring */
@@ -3607,6 +3693,34 @@
       $("launchGoogleOauthBtn").addEventListener("click", () => startLiveGoogleOauth({ silent: false }));
 
       $("backToFeedBtn").addEventListener("click", closeWatchView);
+
+      $("playAllBtn").addEventListener("click", () => {
+        const list = getFilteredVideos();
+        if (!list.length) {
+          showToast("No videos available to play with current filters");
+          return;
+        }
+        state.autoplayNext = true;
+        safeStorage.set("autoplayNext", true);
+        openPlayer(list[0].id);
+        showToast(`Playing all ${list.length} 4K/8K videos in queue`);
+      });
+
+      $("watchPrevBtn").addEventListener("click", () => controlNextPrevVideo(-1));
+      $("watchNextBtn").addEventListener("click", () => controlNextPrevVideo(1));
+
+      $("autoplayToggleBtn").addEventListener("click", () => {
+        state.autoplayNext = !state.autoplayNext;
+        safeStorage.set("autoplayNext", state.autoplayNext);
+        if (state.activeVideoId) renderUpNext(state.activeVideoId);
+        showToast(`Autoplay Next ${state.autoplayNext ? "enabled" : "disabled"}`);
+      });
+
+      $("sidebarLoadMoreBtn").addEventListener("click", () => {
+        if (!state.isLoading && state.nextPageToken) {
+          fetchLiveYouTubeUhd({ append: true });
+        }
+      });
 
       $("descToggleBtn").addEventListener("click", () => {
         state.descExpanded = !state.descExpanded;
